@@ -18,6 +18,12 @@ static_assert(kError < 64, "Prefix/error scratch exceeds reservation");
 constexpr int kHit = int(0x80000000U);
 constexpr int kMiss = 0x40000000;
 constexpr int kSlotMask = 0xFFFF;
+// Keep -1 for a masked row and nonnegative values for Resident physical rows.
+constexpr int kFirstHashReference = -2;
+
+__simt_callee__ inline int pending_bucket(int row) {
+    return row <= kFirstHashReference ? kFirstHashReference - row : -1;
+}
 
 __simt_callee__ inline int minimum(int a, int b) { return a < b ? a : b; }
 __simt_callee__ inline int maximum(int a, int b) { return a > b ? a : b; }
@@ -201,7 +207,12 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // Source/Resident tables are immutable for this invocation. A complete
     // device-table proof lets every AIV translate its own row independently;
     // a mixed request still uses the original leader-owned union/LRU path.
-    if (kQualified && source && resident && requests && attention && num_valid_rows &&
+    const bool shared_request = requests &&
+        ((first > 0 && requests[first - 1] == request) ||
+         (first + 1 < valid_rows && requests[first + 1] == request));
+    const bool can_parallelize_resident = kQualified ||
+        (shared_request && topk == 2048 && d[42] == 128 && d[46] == 128 && d[48] == 128);
+    if (can_parallelize_resident && source && resident && requests && attention && num_valid_rows &&
         int(d[50]) == topk && state_valid && state < int(d[43]) &&
         request >= 0 && request < int(d[39]) && int(d[40]) > 0 && int(d[44]) > 0) {
         const int host0 = source[int64_t(request) * d[41]];
@@ -213,6 +224,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 const int host_page = source[int64_t(request) * d[41] + col];
                 const int page = col < int(d[44]) ? resident[int64_t(state) * d[45] + col] : int(d[47]);
                 missing |= host_page > 0 && (page < 0 || page > 0xFFFFFF || page == int(d[47]));
+                if (!kQualified && missing) break;
             }
             const int lane = tid & 31;
             const uint32_t warp_missing = asc_ballot(int(missing));
@@ -271,8 +283,12 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     while (requests && end < valid_rows && requests[end] == request) ++end;
     __ubuf__ int* keys = scratch;
     __ubuf__ int* values = keys + hash_size;
-    __ubuf__ int* temp = values + hash_size;
-    __ubuf__ uint32_t* masks = (__ubuf__ uint32_t*)(temp + hot);
+    __ubuf__ int* partition_scratch = values + hash_size;
+    // Slot IDs already fit in int16 in the LRU tensor. Split the existing
+    // 32-bit partition scratch into the LRU snapshot and the partition.
+    auto partition = reinterpret_cast<__ubuf__ int16_t*>(partition_scratch);
+    auto lru_snapshot = partition + hot;
+    auto masks = reinterpret_cast<__ubuf__ uint32_t*>(partition_scratch + hot);
     __ubuf__ int* offsets = (__ubuf__ int*)(masks + (hot + 31) / 32);
     __ubuf__ int* sums = offsets + (hot + 31) / 32;
     if (tid < kWarps + 8) sums[tid] = 0;
@@ -341,28 +357,33 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         values[i] = 0x7FFFFFFF;
     }
     asc_syncthreads();
+    int inserted = 0;
     for (int row = first; row < end; ++row) {
         for (int i = tid; i < topk; i += kThreads) {
             const int64_t index = int64_t(row) * topk + i;
             const int host = resolved[index];
             if (output[index] < 0 && host >= 0) {
                 int h = hash_slot(host, hash_size);
-                bool inserted = false;
+                bool found = false;
                 for (int probe = 0; probe < hash_size; ++probe) {
                     // Keys only transition from empty to an immutable host
                     // ID during insertion. Occupied reads need no CAS. Values
                     // only decrease, so a settled earlier position needs no min.
                     int old = keys[h];
-                    if (old == -1) old = asc_atomic_cas(keys + h, -1, host);
+                    if (old == -1) {
+                        old = asc_atomic_cas(keys + h, -1, host);
+                        inserted += old == -1;
+                    }
                     if (old == -1 || old == host) {
                         int position = (row - first) * topk + i;
                         if (values[h] > position) asc_atomic_min(values + h, position);
-                        inserted = true;
+                        output[index] = kFirstHashReference - h;
+                        found = true;
                         break;
                     }
                     h = h + 1 == hash_size ? 0 : h + 1;
                 }
-                if (!inserted) asc_atomic_or(sums + kError, 1);
+                if (!found) asc_atomic_or(sums + kError, 1);
             }
         }
     }
@@ -372,25 +393,37 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
-            if (compact) {
-                compact_attention<kQualified>(d, scratch, row);
-            } else for (int i = tid; i < topk; i += kThreads) {
-                const int value = output[int64_t(row) * topk + i];
-                if (attention) attention[int64_t(row) * d[50] + i] =
+            for (int i = tid; i < topk; i += kThreads) {
+                const int64_t index = int64_t(row) * topk + i;
+                const int value = output[index];
+                if (value <= kFirstHashReference) output[index] = -1;
+                if (!compact && attention) attention[int64_t(row) * d[50] + i] =
                     value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
+            }
+            if (compact) {
+                asc_syncthreads();
+                compact_attention<kQualified>(d, scratch, row);
             }
         }
         return;
     }
     // Publish all hits before choosing ANY eviction. Duplicate cached host IDs
     // protect every copy; the minimum slot is selected, matching sorted keys.
+    const int64_t state_base = int64_t(state) * hot;
+    int first_hot_hits = 0;
     for (int slot = tid; slot < hot; slot += kThreads) {
-        int host = dgi[int64_t(state) * hot + slot];
+        // Read the old order once, alongside the contiguous tag load. Keep it
+        // in UB through both the mask scan and the stable slot partition.
+        lru_snapshot[slot] = lru[state_base + slot];
+        int host = dgi[state_base + slot];
         int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
         // Save membership while every Hot slot is visited. Reuse the existing
         // partition scratch only until all LRU membership masks are complete.
-        temp[slot] = int(h >= 0);
-        if (h >= 0) asc_atomic_min(values + h, kHit | slot);
+        partition[slot] = int16_t(h >= 0);
+        if (h >= 0) {
+            const int old = asc_atomic_min(values + h, kHit | slot);
+            first_hot_hits += old >= 0;
+        }
     }
     asc_syncthreads();
     // Compute all warp hit masks first, then scan the tile counts once.
@@ -398,8 +431,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // 512-slot tile. No cross-AIV state or graph-lifetime changes.
     for (int base = 0; base < hot; base += kThreads) {
         int p = base + tid;
-        int slot = p < hot ? int(lru[int64_t(state) * hot + p]) : -1;
-        bool member = slot >= 0 && slot < hot && temp[slot] != 0;
+        int slot = p < hot ? int(lru_snapshot[p]) : -1;
+        bool member = slot >= 0 && slot < hot && partition[slot] != 0;
         uint32_t mask = asc_ballot(int(p < hot && member));
         if ((tid & 31) == 0 && p < hot) {
             masks[p >> 5] = mask;
@@ -424,18 +457,17 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         }
     }
     for (int p = tid; p < hot; p += kThreads) {
-        int slot = int(lru[int64_t(state) * hot + p]);
+        int slot = int(lru_snapshot[p]);
         uint32_t mask = masks[p >> 5];
         uint32_t bit = uint32_t(1) << (p & 31);
         bool hit = (mask & bit) != 0;
         int rank = offsets[p >> 5] + __popc(mask & (bit - 1)) + int(hit);
-        temp[hit ? rank - 1 : hot - 1 - (p - rank)] = slot;
+        partition[hit ? rank - 1 : hot - 1 - (p - rank)] = int16_t(slot);
     }
     asc_syncthreads();
-    // Count distinct misses first: bounds failure must not partially mutate LRU.
-    int own_misses = 0;
-    for (int h = tid; h < hash_size; h += kThreads) own_misses += keys[h] >= 0 && values[h] >= 0;
-    prefix(own_misses, sums, tid);
+    // Count only first insertions and first transitions to Hot hits. All
+    // duplicate Hot slots stay protected when determining eviction capacity.
+    prefix(inserted - first_hot_hits, sums, tid);
     int total_misses = sums[kTotal];
     asc_syncthreads();
     if (hit_count + total_misses > int(d[53]) || total_misses > hot - hit_count) {
@@ -458,8 +490,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int position = base + tid;
             bool active = position < positions;
             int row = first + position / topk, col = position % topk;
-            int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
-            int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
+            int h = active ? pending_bucket(output[int64_t(row) * topk + col]) : -1;
             uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
             if ((tid & 31) == 0 && active) {
                 masks[position >> 5] = mask;
@@ -481,9 +512,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (mask & bit) {
                 int rank = offsets[position >> 5] + __popc(mask & (bit - 1));
                 int row = first + position / topk, col = position % topk;
-                int host = resolved[int64_t(row) * topk + col];
-                int h = lookup(keys, host, hash_size);
-                int slot = temp[hot - 1 - rank];
+                int h = pending_bucket(output[int64_t(row) * topk + col]);
+                int host = keys[h];
+                int slot = partition[hot - 1 - rank];
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 int physical = block * int(d[48]) + slot % int(d[48]);
                 values[h] = kMiss | slot;
@@ -500,13 +531,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         int position = base + tid;
         bool active = position < (end - first) * topk;
         int row = first + position / topk, col = position % topk;
-        int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
-        int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
+        int h = active ? pending_bucket(output[int64_t(row) * topk + col]) : -1;
         bool miss = h >= 0 && values[h] == position;
         int rank = prefix(miss, sums, tid) - 1 + consumed;
         int tile_misses = sums[kTotal];
         if (miss) {
-            int slot = temp[hot - 1 - rank];
+            int host = keys[h];
+            int slot = partition[hot - 1 - rank];
             int block = table[int64_t(request) * d[49] + slot / int(d[48])];
             int physical = block * int(d[48]) + slot % int(d[48]);
             values[h] = kMiss | slot;
@@ -525,7 +556,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     for (int p = tid; p < hot; p += kThreads) {
         int source_pos = p < remaining ? hot - 1 - total_misses - p :
             (p < remaining + total_misses ? hot - 1 - (p - remaining) : p - remaining - total_misses);
-        lru[int64_t(state) * hot + p] = int16_t(temp[source_pos]);
+        lru[state_base + p] = partition[source_pos];
     }
     // The successful union path leaves kError clear. Its final barrier below
     // also retires all LRU readers before any compaction reuses scratch.
@@ -535,9 +566,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         for (int i = tid; i < topk; i += kThreads) {
             int64_t index = int64_t(row) * topk + i;
             int physical = output[index];
-            int host = resolved[index];
-            if (physical < 0 && host >= 0) {
-                int h = lookup(keys, host, hash_size);
+            int h = pending_bucket(physical);
+            if (h >= 0) {
                 int slot = values[h] & kSlotMask;
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 physical = block * int(d[48]) + slot % int(d[48]);
