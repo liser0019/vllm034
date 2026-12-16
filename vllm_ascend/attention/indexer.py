@@ -145,6 +145,36 @@ class QLIMetadataBuffers:
         self.max_num_reqs = max_num_reqs
         self._buffers: dict[Hashable, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
+    def build_ordered(
+        self,
+        common: CommonAttentionMetadata,
+        buffer_key: Hashable,
+        starts: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> QLIMetadata:
+        """Build once for equal query geometry, never sharing page or slot maps."""
+        schedules = getattr(common, "ordered_qli_schedules", None)
+        if schedules is not None:
+            # Starts and lengths are 1-D views. Distinct per-group tables
+            # need not alias; the schedule depends only on these two inputs.
+            key = (
+                self.config,
+                starts.data_ptr(),
+                lengths.data_ptr(),
+                lengths.numel(),
+                starts.stride(0),
+                lengths.stride(0),
+                starts.dtype,
+                lengths.dtype,
+                starts.device,
+            )
+            if key in schedules:
+                return schedules[key]
+        schedule = self.build(buffer_key, starts, lengths, torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata)
+        if schedules is not None:
+            schedules[key] = schedule
+        return schedule
+
     def build(
         self,
         key: Hashable,
@@ -2038,13 +2068,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and num_reqs
             and common_attn_metadata.max_query_len <= self.decode_threshold
         ):
-            # The local V2 schedule is distinct from the built-in CANN layout.
-            metadata.ordered_qli_inputs = self._ordered_buffers.build(
-                buffer_key,
-                query_start_loc,
-                actual_seq_lengths_key,
-                torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata,
-            )
+            # Later MTP iterations still write the new K and update RoPE.
+            # Only the unused TopK schedule can be omitted.
+            if not getattr(common_attn_metadata, "mtp_reuses_topk", False):
+                metadata.ordered_qli_inputs = self._ordered_buffers.build_ordered(
+                    common_attn_metadata, buffer_key, query_start_loc, actual_seq_lengths_key
+                )
         elif self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
