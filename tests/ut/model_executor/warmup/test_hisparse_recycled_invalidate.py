@@ -253,3 +253,24 @@ def test_recycled_ids_use_precompiled_kernel_without_per_bucket_upload(binding):
     assert compiled.__getitem__.call_args_list == [call((2, 1, 5)), call((2, 2, 5))]
     binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * (BUCKET - 1)))
     assert binding.upload.call_count == 2
+
+
+def test_tuple_launcher_negotiates_only_during_warmup(binding):
+    compiled = binding.warmup.return_value
+    compiled.src.signature = {"blocks": ("i32",) * BUCKET, "TILE": "constexpr"}
+    binding.sentinel_launch.side_effect = [TypeError("launch expects 16 arguments, got 47"), None]
+    owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
+    assert binding.sentinel_launch.call_count == 2
+    assert binding.sentinel_launch.call_args.args[2] == (0,) * BUCKET
+    states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
+    assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
+    expected = (1,) + (9,) * (BUCKET - 1)
+    binding.launch.assert_called_once_with(binding.sentinel, states, expected, 3, 10240, 128, 2048)
+
+
+def test_launcher_unrelated_type_error_is_not_retried(binding):
+    binding.warmup.return_value.src.signature = {"blocks": ("i32",) * BUCKET}
+    binding.sentinel_launch.side_effect = TypeError("invalid device pointer")
+    with pytest.raises(TypeError, match="invalid device pointer"):
+        recycled.RecycledGroupInvalidator.bind(binding.worker)
+    assert binding.sentinel_launch.call_count == 1

@@ -94,15 +94,27 @@ class RecycledGroupInvalidator:
         constants = (self._states, self._hot, self._block_size, _TILE)
         grid = (len(self._tables), 1, self._tiles)
         self._range_kernel = _invalidate_recycled_range[grid](self._pointer_table, dummy_states, 0, 0, *constants)
-        # Ascend's launcher expects flat scalars even for a tuple-typed kernel argument.
-        # Compile the tuple once, then use the same flat ABI for warmup and serving.
+        # Compile once, then negotiate tuple packing on the invalid state.
+        # Older launchers take scalar IDs even for a tuple kernel parameter.
         blocks = (0,) * RECYCLED_BLOCK_BUCKET
         self._kernel = _invalidate_recycled_groups.warmup(
             self._pointer_table, dummy_states, blocks, *constants, grid=grid
         )
         # Triton versions differ in whether a compiled launcher takes constexpr arguments.
         self._constants = constants if "constexpr" in self._kernel.src.signature.values() else ()
-        self._kernel[grid](self._pointer_table, dummy_states, *blocks, *self._constants)
+        self._tuple_blocks = False
+        launch = self._kernel[grid]
+        try:
+            launch(self._pointer_table, dummy_states, *blocks, *self._constants)
+        except TypeError as exc:
+            # Triton Ascend's tuple-aware launcher checks arity before enqueue.
+            # Leave device errors and unrelated type failures visible.
+            if not str(exc).startswith("launch expects ") or not isinstance(
+                self._kernel.src.signature.get("blocks"), tuple
+            ):
+                raise
+            launch(self._pointer_table, dummy_states, blocks, *self._constants)
+            self._tuple_blocks = True
 
         # Use power-of-two subpages to keep addressing exact for 1792-row pages too.
         shift = (self._block_size & -self._block_size).bit_length() - 1
@@ -188,6 +200,7 @@ class RecycledGroupInvalidator:
             chunk = blocks[start : start + RECYCLED_BLOCK_BUCKET]
             # Repeating the last ID preserves membership without a sentinel.
             chunk.extend([chunk[-1]] * (RECYCLED_BLOCK_BUCKET - len(chunk)))
-            launch(self._pointer_table, indices, *chunk, *self._constants)
+            block_args = (tuple(chunk),) if self._tuple_blocks else chunk
+            launch(self._pointer_table, indices, *block_args, *self._constants)
             start += RECYCLED_BLOCK_BUCKET
         return True
