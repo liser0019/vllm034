@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""One-device FP8 HiSparse comparison. Run unchanged from each checkout.
+"""Single-node FP8 HiSparse comparison. Run unchanged from each checkout.
 
 Use a separate process per build. The warm-up primes the prefix cache, so
 request_wall_ms is a warm-prefix measurement, not a cold prefill result.
@@ -77,7 +77,7 @@ def summary(runs):
     }
 
 
-def read_hisparse_counters():
+def read_hisparse_counters(worker=None):
     """Sample on-device counters outside the timing window, before engine shutdown.
 
     The connector periodically flushes these counters. They show activity
@@ -87,9 +87,9 @@ def read_hisparse_counters():
     from vllm.distributed.kv_transfer import get_kv_transfer_group
 
     torch.npu.synchronize()
-    worker = get_kv_transfer_group().connector_worker
+    connector = get_kv_transfer_group().connector_worker
     counters = {}
-    for handle, name in zip(worker.cache_handles, worker.cache_layer_names, strict=True):
+    for handle, name in zip(connector.cache_handles, connector.cache_layer_names, strict=True):
         runtime = handle.runtime
         if not runtime.is_group_leader:
             continue
@@ -103,7 +103,16 @@ def read_hisparse_counters():
             "host_to_device_bytes": misses * group.stats_row_bytes,
             "ordered_totals": None if plan is None else plan.totals[:-1].cpu().tolist(),
         }
-    return counters
+    layers = {}
+    if worker is not None:
+        for name, layer in worker.vllm_config.compilation_config.static_forward_context.items():
+            if "indexer" not in name:
+                continue
+            kv = getattr(layer, "kv_cache", None)
+            tensors = (kv,) if isinstance(kv, torch.Tensor) else kv
+            if isinstance(tensors, (tuple, list)):
+                layers[name] = [(str(t.dtype), list(t.shape)) for t in tensors if isinstance(t, torch.Tensor)]
+    return {"counters": counters, "indexer_cache": layers}
 
 
 def run(args):
@@ -118,8 +127,8 @@ def run(args):
     options = dict(
         model=str(args.model.resolve()),
         seed=args.seed,
-        tensor_parallel_size=1,
-        distributed_executor_backend="uni",
+        tensor_parallel_size=args.tp,
+        distributed_executor_backend="mp" if args.tp > 1 else "uni",
         quantization="ascend",
         block_size=128,
         kv_cache_dtype="fp8",
@@ -150,7 +159,7 @@ def run(args):
             "method": "mtp",
             "num_speculative_tokens": args.mtp,
             "quantization": "ascend",
-            "enforce_eager": True,
+            "enforce_eager": False,
         }
     config = json.loads(json.dumps(options))
     print("BENCH OPTIONS", config, flush=True)
@@ -165,12 +174,13 @@ def run(args):
             input_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
             skip=args.skip,
             output_len=args.output_len,
-            hisparse=read_hisparse_counters(),
             runs=runs,
             summary=summary(runs),
         )
         args.output.write_text(json.dumps(result, indent=2) + "\n")
         print("BENCH RESULT", result["summary"], flush=True)
+        result["hisparse"] = llm.collective_rpc(read_hisparse_counters)
+        args.output.write_text(json.dumps(result, indent=2) + "\n")
     finally:
         llm.llm_engine.engine_core.shutdown()
 
@@ -209,6 +219,7 @@ if __name__ == "__main__":
     bench.add_argument("output", type=Path)
     bench.add_argument("--input-len", type=int, default=16384)
     bench.add_argument("--output-len", type=int, default=128)
+    bench.add_argument("--tp", type=int, default=1)
     bench.add_argument("--batch", type=int, default=2)
     bench.add_argument("--mtp", type=int, choices=range(8), default=3)
     bench.add_argument("--repeats", type=int, default=3)
