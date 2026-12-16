@@ -381,3 +381,36 @@ def test_current_kv_uses_causal_write_slots_across_partial_acceptance(width, cap
             assert expected["stats"][1] == (1 if step == 0 else 0)
             shadow = plan.shadow.cpu()
             assert shadow[2, 0] == 42 and (shadow >= 0).sum() == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("columns", [1, 1603, 8192])
+def test_ordered_strided_indexer_pages_and_slots(dtype, columns):
+    from vllm_ascend.ops.triton.hisparse_ordered import map_strided_pages
+
+    device = torch.device("npu", torch.npu.current_device())
+    src = torch.arange(3 * (columns + 1), dtype=torch.int32).view(3, -1)
+    src[:, 0] = -1
+    pages = src.to(device)[:, :columns]
+    dest = torch.full((3, columns + 3), -7, device=device, dtype=torch.int32)
+    values = [-10, -1, 0, 1, 127, 128, 129, 255, 4096, 65537, 1048575]
+    slots = torch.tensor(values, dtype=dtype, device=device)
+    out = torch.empty_like(slots)
+
+    def remap():
+        map_strided_pages(pages, slots, dest[:, :columns], out, 3, 128)
+
+    remap()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        remap()
+    for increment in (0, 128):
+        slots.add_(increment)
+        pages.add_(increment)
+        graph.replay()
+        logical = slots.cpu()
+        expected = torch.where(logical < 0, -1, logical + (logical // 128) * 256)
+        torch.testing.assert_close(out.cpu(), expected)
+        torch.testing.assert_close(dest[:, :columns].cpu(), pages.cpu() * 3)
+        assert torch.all(dest[:, columns:].cpu() == -7)

@@ -2124,12 +2124,26 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         rows, columns = metadata.block_table.shape
         table = table_buffer[:rows, :columns]
         slots = slot_buffer[: metadata.slot_mapping.numel()]
-        torch.mul(metadata.block_table, stride, out=table)
         logical = metadata.slot_mapping
-        nonnegative = logical.clamp_min(0)
-        physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
-        physical += nonnegative % self.kernel_block_size
-        slots.copy_(torch.where(logical >= 0, physical, -1))
+        if (
+            HAS_TRITON
+            and self._ordered_buffers is not None
+            and logical.device.type == "npu"
+            and logical.is_contiguous()
+            and 0 < logical.numel() <= 512
+            and columns > 0
+            and metadata.block_table.stride(1) == 1
+            and common_attn_metadata.max_query_len <= self.decode_threshold
+        ):
+            from vllm_ascend.ops.triton.hisparse_ordered import map_strided_pages
+
+            map_strided_pages(metadata.block_table, logical, table, slots, stride, self.kernel_block_size)
+        else:
+            torch.mul(metadata.block_table, stride, out=table)
+            nonnegative = logical.clamp_min(0)
+            physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
+            physical += nonnegative % self.kernel_block_size
+            slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
         metadata.slot_mapping = slots
         return metadata
