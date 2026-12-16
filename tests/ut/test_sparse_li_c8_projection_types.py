@@ -76,12 +76,12 @@ def load_sparse_config_type(use_int8_adaptor=True):
     return namespace["AscendConfig"]
 
 
-def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True):
+def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True, hisparse=None):
     config = load_sparse_config_type(use_int8_adaptor)()
     config.configure(
         SimpleNamespace(
             quant_config=SimpleNamespace(quant_description=description),
-            attention_config=SimpleNamespace(indexer_kv_dtype=dtype),
+            attention_config=SimpleNamespace(indexer_kv_dtype=dtype, hisparse_config=hisparse),
         ),
         use_sparse=sparse,
     )
@@ -89,6 +89,18 @@ def make_config(description, *, dtype="int8", sparse=True, use_int8_adaptor=True
 
 
 class TestSparseLIC8ProjectionTypes(unittest.TestCase):
+    def test_hisparse_explicit_fp8_recipe_does_not_quantize_bf16_edge_layers(self):
+        layers = [0, 1, 2, *range(6, 75, 4), 78]
+        fp8 = list(range(6, 67, 4))
+        description = {f"model.layers.{i}.self_attn.indexer.wq_b.weight": "W8A8_MXFP8" for i in layers}
+        description.update({f"model.layers.{i}.self_attn.indexer.quant_type": "FP8_DYNAMIC" for i in fp8})
+        for config, expected in ((None, layers), ({}, fp8)):
+            recipe = make_config(description, dtype="fp8", use_int8_adaptor=False, hisparse=config)
+            selected = [
+                i for i in layers if recipe.is_sparse_li_c8_layer(f"model.layers.{i}.self_attn.indexer.k_cache")
+            ]
+            self.assertEqual(selected, expected)
+
     def test_a5_keeps_original_projection_and_explicit_type_resolution(self):
         prefix = "model.layers.3.self_attn.indexer"
         config = make_config({f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"}, use_int8_adaptor=False)

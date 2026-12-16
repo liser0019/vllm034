@@ -239,6 +239,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
+    ordered_qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1346,6 +1347,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             if self.use_sharded_dcp
             else DeviceOperator.get_indexer_metadata_config(kv_cache_spec, vllm_config.model_config.hf_text_config)
         )
+        self._ordered_buffers: QLIMetadataBuffers | None = None
         self._qli_metadata_buffers = (
             QLIMetadataBuffers(qli_config, self._max_num_reqs) if qli_config is not None else None
         )
@@ -1929,7 +1931,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )
-        if self._qli_metadata_buffers is not None and num_reqs:
+        if (
+            self._ordered_buffers is not None
+            and num_reqs
+            and common_attn_metadata.max_query_len <= self.decode_threshold
+        ):
+            # The local V2 schedule is distinct from the built-in CANN layout.
+            metadata.ordered_qli_inputs = self._ordered_buffers.build(
+                buffer_key,
+                query_start_loc,
+                actual_seq_lengths_key,
+                torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata,
+            )
+        elif self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
             metadata.qli_inputs = self._qli_metadata_buffers.build(
@@ -1950,6 +1964,11 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
+        if self._cache_layers and all(getattr(layer, "_ascend_ordered", False) for layer in self._cache_layers):
+            hf = vllm_config.model_config.hf_text_config
+            self._ordered_buffers = QLIMetadataBuffers(
+                QLIMetadataConfig(hf.index_n_heads, hf.index_head_dim, 1), self._max_num_reqs
+            )
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (

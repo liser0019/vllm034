@@ -219,6 +219,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "chunk_fwd_o_vllm"
         "k2q_csr"
         "qsa_union_inputs"
+        "hisparse_ordered_resolve"
+        "lightning_indexer_bf_ordered_s2"
         "hisparse_resolve_residency"
     )
 
