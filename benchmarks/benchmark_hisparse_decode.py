@@ -89,10 +89,10 @@ def read_hisparse_counters(worker=None):
     torch.npu.synchronize()
     connector = get_kv_transfer_group().connector_worker
     counters = {}
-    for handle, name in zip(connector.cache_handles, connector.cache_layer_names, strict=True):
+    # Core 0.35 binds names to leaders once at cache registration.
+    # Following layers share their group's statistics.
+    for name, handle in connector._group_leaders:
         runtime = handle.runtime
-        if not runtime.is_group_leader:
-            continue
         group = runtime.index_group
         hits, misses = group.swap_stats.cpu().tolist()
         plan = getattr(runtime.cache_ops.workspace, "ordered", None)
@@ -165,10 +165,16 @@ def run(args):
     print("BENCH OPTIONS", config, flush=True)
     llm = LLM(**options)
     try:
+        print("BENCH prime prefix cache", flush=True)
         llm.generate(prompts, SamplingParams(max_tokens=1, **params), use_tqdm=False)
+        print("BENCH warm decode", flush=True)
         llm.generate(prompts, SamplingParams(max_tokens=min(32, args.output_len), **params), use_tqdm=False)
         sampling = SamplingParams(max_tokens=args.output_len, **params)
-        runs = [measure(llm.llm_engine, prompts, sampling, i, args.skip) for i in range(args.repeats)]
+        runs = []
+        for i in range(args.repeats):
+            run_result = measure(llm.llm_engine, prompts, sampling, i, args.skip)
+            runs.append(run_result)
+            print("BENCH run", i + 1, summary([run_result]), flush=True)
         result = dict(
             config=config,
             input_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
